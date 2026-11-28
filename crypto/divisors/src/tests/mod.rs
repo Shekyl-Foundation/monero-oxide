@@ -1,3 +1,5 @@
+use core::borrow::Borrow as _;
+
 use rand_core::OsRng;
 
 use group::{
@@ -6,14 +8,28 @@ use group::{
 };
 use dalek_ff_group::{EdwardsPoint, FieldElement};
 
-use crate::{DivisorCurve, Poly, slope_intercept, new_divisor};
+use crate::{
+  DivisorCurve, Poly, new_divisor,
+  reference::{self, slope_intercept},
+};
 
 mod poly;
+
+/// Create a divisor with the evaluation-form calculator, as the prover does.
+fn fast_divisor<C: DivisorCurve>(points: &[C]) -> Option<Poly<C::FieldElement>> {
+  let points = points.iter().copied().map(C::XyPoint::from).collect::<Vec<_>>();
+  new_divisor::<C>(&points, C::interpolator_for_scalar_mul().borrow())
+}
+
+/// If these polynomials are equal in value, whatever zero coefficients either carries.
+fn same_poly<C: DivisorCurve>(a: &Poly<C::FieldElement>, b: &Poly<C::FieldElement>) -> bool {
+  bool::from((a.clone() - b.clone()).is_zero())
+}
 
 // Equation 4 in the security proofs
 fn check_divisor<C: DivisorCurve>(points: Vec<C>) {
   // Create the divisor
-  let divisor = new_divisor::<C>(&points).unwrap();
+  let divisor = fast_divisor::<C>(&points).unwrap();
   let eval = |c| {
     let (x, y) = C::to_xy(c).unwrap();
     divisor.eval(x, y)
@@ -48,8 +64,14 @@ fn test_divisor<C: DivisorCurve>() {
     // Perform the original check
     check_divisor(points.clone());
 
+    // The calculator must agree with the construction over `Poly`'s arithmetic
+    assert!(same_poly::<C>(
+      &fast_divisor::<C>(&points).unwrap(),
+      &reference::new_divisor::<C>(&points).unwrap()
+    ));
+
     // Create the divisor
-    let divisor = new_divisor::<C>(&points).unwrap();
+    let divisor = fast_divisor::<C>(&points).unwrap();
 
     // For a divisor interpolating 256 points, as one does when interpreting a 255-bit discrete log
     // with the result of its scalar multiplication against a fixed generator, the lengths of the
