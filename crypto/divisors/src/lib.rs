@@ -9,7 +9,7 @@ use core::{borrow::Borrow, ops::Add as _};
 use alloc::{boxed::Box, vec, vec::Vec};
 
 use subtle::{Choice, CtOption, ConditionallySelectable, ConstantTimeEq, ConstantTimeGreater as _};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use group::{
   ff::{Field, PrimeField, PrimeFieldBits, BatchInvert as _},
@@ -20,7 +20,7 @@ mod barycentric;
 pub use barycentric::Interpolator;
 
 mod divisor;
-use divisor::{SmallDivisor, Divisor};
+use divisor::{SmallDivisor, Removed, Divisor};
 
 mod ec;
 pub use ec::{Projective, XyPoint};
@@ -28,8 +28,10 @@ pub use ec::{Projective, XyPoint};
 mod poly;
 pub use poly::Poly;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 mod reference;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 #[cfg(test)]
 mod tests;
@@ -47,9 +49,12 @@ pub trait DivisorCurve: Group + ConstantTimeEq + ConditionallySelectable + Zeroi
   fn b() -> Self::FieldElement;
 
   /// The type representing an interpolator which has been borrowed.
-  type BorrowedInterpolator: Borrow<Interpolator<Self::FieldElement>>;
+  type BorrowedInterpolator: Borrow<Interpolator<Self>>;
   /// Precomputed interpolator required for interpolating a divisor representing a scalar
   /// multiplication.
+  ///
+  /// This is `Interpolator::<Self>::new`, of a degree sufficient for `Self::Scalar::NUM_BITS + 1`
+  /// points, ideally built once.
   fn interpolator_for_scalar_mul() -> Self::BorrowedInterpolator;
 
   /// Convert a point to its affine coordinates.
@@ -61,8 +66,9 @@ pub trait DivisorCurve: Group + ConstantTimeEq + ConditionallySelectable + Zeroi
 }
 
 type Xy<C> = (<C as DivisorCurve>::FieldElement, <C as DivisorCurve>::FieldElement);
-type Denom<C> =
-  (CtOption<<C as DivisorCurve>::FieldElement>, CtOption<<C as DivisorCurve>::FieldElement>);
+type Denom<C> = [Removed<<C as DivisorCurve>::FieldElement>; 2];
+/// A line, and the points the merge it is for removes.
+type LineAndDenom<C> = (SmallDivisor<<C as DivisorCurve>::FieldElement>, Denom<C>);
 
 struct LineArgs<C: DivisorCurve> {
   /// The `b` to use when calculating the line.
@@ -141,7 +147,7 @@ fn slopes_and_intercepts<C: DivisorCurve>(
 
 /// Complete calculation of a line from its arguments and the (potentitally stubbed)
 /// slope/intercept.
-fn finish_line<F: PrimeField>(
+fn finish_line<F: PrimeField + Zeroize>(
   slope: F,
   intercept: F,
   both_are_identity: Choice,
@@ -162,9 +168,7 @@ fn finish_line<F: PrimeField>(
 }
 
 /// Computes all lines required to construct a divisor, batching expensive operations.
-fn lines_and_denoms<C: DivisorCurve>(
-  points: &[C::XyPoint],
-) -> Vec<(SmallDivisor<C::FieldElement>, Denom<C>)> {
+fn lines_and_denoms<C: DivisorCurve>(points: &[C::XyPoint]) -> Zeroizing<Vec<LineAndDenom<C>>> {
   // All the pairs of points from which lines will be created
   let pairs = {
     let mut pairs = Vec::<[C::XyPoint; 2]>::with_capacity(points.len());
@@ -226,7 +230,7 @@ fn lines_and_denoms<C: DivisorCurve>(
       let ax = CtOption::new(*a_x, !pair[0].is_identity());
       let (b_x, _) = b_xy;
       let bx = CtOption::new(b_x, !pair[1].is_identity());
-      let denom = (ax, bx);
+      let denom = [Removed::new(ax), Removed::new(bx)];
       let [a, b] = pair;
       let args = line_args::<C>(a, b, *a_x, b_x, &gen);
       let LineArgs { b, both_are_identity, one_is_identity_or_additive_inverses } = args;
@@ -236,23 +240,28 @@ fn lines_and_denoms<C: DivisorCurve>(
 
   let slopes_and_intercepts = slopes_and_intercepts::<C>(a_xy, &b);
 
-  line_args_and_denom
-    .into_iter()
-    .zip(slopes_and_intercepts)
-    .map(
-      |(((both_are_identity, one_is_identity_or_additive_inverses), denom), (slope, intercept))| {
-        let line =
-          finish_line(slope, intercept, both_are_identity, one_is_identity_or_additive_inverses);
-        (line, denom)
-      },
-    )
-    .collect()
+  Zeroizing::new(
+    line_args_and_denom
+      .into_iter()
+      .zip(slopes_and_intercepts)
+      .map(
+        |(
+          ((both_are_identity, one_is_identity_or_additive_inverses), denom),
+          (slope, intercept),
+        )| {
+          let line =
+            finish_line(slope, intercept, both_are_identity, one_is_identity_or_additive_inverses);
+          (line, denom)
+        },
+      )
+      .collect(),
+  )
 }
 
 /// Convert divisor from univariate to bivariate representation.
 fn divisor_to_poly<C: DivisorCurve>(
   divisor: &Divisor<C::FieldElement>,
-  interpolator: &Interpolator<C::FieldElement>,
+  interpolator: &Interpolator<C>,
 ) -> Option<Poly<C::FieldElement>> {
   let [a, b] = divisor.interpolate(interpolator)?;
   let zero_coefficient = a[0];
@@ -272,10 +281,15 @@ fn divisor_to_poly<C: DivisorCurve>(
 ///
 /// If the arguments were valid, this function executes in an amount of time constant to the amount
 /// of points.
+///
+/// Every division this performs is by the evaluations of `(x - x_1)(x - x_2)`, for `x_1, x_2` the
+/// `x` coordinates of points on the curve, at the interpolator's points. As none of those is the
+/// `x` coordinate of a point on the curve, no such evaluation is zero and every division is
+/// defined, for every set of points.
 #[allow(clippy::new_ret_no_self)]
 pub fn new_divisor<C: DivisorCurve>(
   points: &[C::XyPoint],
-  interpolator: &Interpolator<C::FieldElement>,
+  interpolator: &Interpolator<C>,
 ) -> Option<Poly<C::FieldElement>> {
   // No points were passed in, this is the point at infinity, or the single point isn't infinity
   // and accordingly doesn't sum to infinity. All three cause us to return None
@@ -294,13 +308,15 @@ pub fn new_divisor<C: DivisorCurve>(
 
   let points_len = points.len();
 
-  let modulus = Divisor::compute_modulus(C::a(), C::b(), interpolator.required_evaluations());
+  let domain = interpolator.domain();
+  let modulus = Divisor::compute_modulus(C::a(), C::b(), domain);
   // Create the initial set of divisors
   let mut divs = vec![];
-  let mut all_lines = lines_and_denoms::<C>(points).into_iter();
+  let all_lines = lines_and_denoms::<C>(points);
+  let mut all_lines = all_lines.iter().copied();
   for _ in 0 .. ((points_len / 2) + (points_len % 2)) {
     let (line, _) = all_lines.next().unwrap();
-    divs.push(Divisor::<C::FieldElement>::from_small(line, &modulus));
+    divs.push(Divisor::<C::FieldElement>::from_small(line, domain));
   }
 
   // Our Poly algorithm is leaky and will create an excessive amount of y x**j and x**j
@@ -342,7 +358,7 @@ pub fn new_divisor<C: DivisorCurve>(
 
       // Merge the two divisors
       let (line, denom) = all_lines.next().unwrap();
-      let merged = Divisor::merge([a_div, b_div], line, denom, &modulus);
+      let merged = Divisor::merge([a_div, b_div], line, denom, &modulus, domain);
       next_divs.push(merged);
     }
 
@@ -600,15 +616,15 @@ mod ed25519 {
     // With `std`, the interpolator is built once. Without it, this crate has no lock to build it
     // behind, so each call builds its own.
     #[cfg(feature = "std")]
-    type BorrowedInterpolator = &'static Interpolator<Self::FieldElement>;
+    type BorrowedInterpolator = &'static Interpolator<Self>;
     #[cfg(feature = "std")]
     fn interpolator_for_scalar_mul() -> Self::BorrowedInterpolator {
-      static PRECOMPUTE: std::sync::LazyLock<Interpolator<FieldElement>> =
+      static PRECOMPUTE: std::sync::LazyLock<Interpolator<EdwardsPoint>> =
         std::sync::LazyLock::new(|| Interpolator::new(SCALAR_MUL_INTERPOLATOR_DEGREE));
       &PRECOMPUTE
     }
     #[cfg(not(feature = "std"))]
-    type BorrowedInterpolator = Interpolator<Self::FieldElement>;
+    type BorrowedInterpolator = Interpolator<Self>;
     #[cfg(not(feature = "std"))]
     fn interpolator_for_scalar_mul() -> Self::BorrowedInterpolator {
       Interpolator::new(SCALAR_MUL_INTERPOLATOR_DEGREE)
