@@ -1,0 +1,53 @@
+# crypto/prism-ct-barrier is a copy of shekyl-prism's crate (crypto/prism-ct-barrier/PROVENANCE.md).
+#
+# - provenance: the copied files against the hashes recorded beside them, and against shekyl-prism
+#   itself at the recorded commit. This job fetches shekyl-prism; no build does.
+# - asm: AUDIT.md's "the template emits no instruction" on x86_64 and aarch64, on shekyl-core's
+#   shipped toolchain, named below. AUDIT.md requires it on every toolchain bump, so it runs when
+#   this repository's rust-toolchain.toml changes as well as when the crate does.
+name: prism-ct-barrier
+
+on:
+  push:
+    branches:
+      - chore/crypto-resync-from-tip
+      - 'fcmp\+\+'
+    paths: &paths
+      - 'crypto/prism-ct-barrier/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/prism-ct-barrier.yml'
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+env:
+  # shekyl-core's pinned toolchain (its rust/rust-toolchain.toml), the one its release binaries are
+  # built with. Moves with shekyl-core's toolchain bump; this repository's own pin is 1.94.1.
+  CORE_TOOLCHAIN: 1.94.0
+
+jobs:
+  provenance:
+    name: prism-ct-barrier is shekyl-prism's, file for file
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # 6.0.0
+      - name: the copied files against their recorded hashes
+        run: crypto/prism-ct-barrier/check-provenance.sh
+      - name: fetch shekyl-prism (blobs on demand)
+        run: git clone --quiet --filter=blob:none --no-checkout https://github.com/Shekyl-Foundation/shekyl-prism "$RUNNER_TEMP/shekyl-prism"
+      - name: the copied files against shekyl-prism at the recorded commit
+        run: crypto/prism-ct-barrier/check-prism-source.sh "$RUNNER_TEMP/shekyl-prism"
+
+  asm:
+    name: prism-ct-barrier emits no instruction, on shekyl-core's toolchain
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # 6.0.0
+      - name: install shekyl-core's toolchain with the aarch64 standard library
+        run: rustup toolchain install "$CORE_TOOLCHAIN" --profile minimal --target x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+      - name: the barrier's assembly, x86_64 and aarch64
+        run: crypto/prism-ct-barrier/check-asm.sh "$CORE_TOOLCHAIN"
