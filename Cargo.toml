@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crypto/prism-ct-barrier",
   "crypto/helioselene",
 
   "crypto/divisors",

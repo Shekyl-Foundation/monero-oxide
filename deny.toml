@@ -16,6 +16,16 @@ ignore = [
   # change, not a lockfile bump. Ignored by the maintainer's ruling of
   # 2026-10-24, as in shekyl-core's rust/.cargo/audit.toml.
   { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is the audited pin under helioselene (CA-1); ruled 2026-10-24" },
+  # curve25519-dalek 4.1.3: the AVX-512 backend can compute a scalar
+  # multiplication on an attacker-chosen point wrongly. On 4.0.0-4.1.3 that
+  # backend is selected only in a build made with a nightly toolchain, run on a
+  # CPU with avx512ifma and avx512vl. This repository and shekyl-core build on
+  # stable (1.94), so the backend is never compiled in. The fix is 5.1.0, a
+  # major version that dalek-ff-group 0.5, ed25519-dalek and x25519-dalek do
+  # not take, so no lockfile bump reaches it. The move to 5.x is queued at the
+  # end of shekyl-core's crypto audit. Ignored by the maintainer's ruling of
+  # 2026-11-29.
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.x enables the AVX-512 backend only on nightly; we build on stable. 5.x move queued (ruled 2026-11-29)" },
 ]
 
 [licenses]
