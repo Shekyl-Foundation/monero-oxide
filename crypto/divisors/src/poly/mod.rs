@@ -175,6 +175,38 @@ impl<F: Zeroize + PrimeField> Poly<F> {
     (diff_x, diff_y)
   }
 
+  /// Lengths of `x_coefficients` and of the one `yx` row, for a divisor of `point_count` points.
+  pub(crate) const fn divisor_coefficient_lengths(point_count: usize) -> (usize, usize) {
+    (point_count / 2, point_count.div_ceil(2).saturating_sub(2))
+  }
+
+  /// Drop the high coefficients a divisor of `point_count` points does not have.
+  ///
+  /// Those coefficients are zero. The tail is zeroized.
+  pub(crate) fn trim_to_point_count(&mut self, point_count: usize) {
+    let (x_len, yx_len) = Self::divisor_coefficient_lengths(point_count);
+    // A reduced divisor has a single power of `y`.
+    debug_assert!(self.yx_coefficients.len() <= 1);
+    if let Some(yx) = self.yx_coefficients.first_mut() {
+      truncate_zero_tail(yx, yx_len);
+    }
+    truncate_zero_tail(&mut self.x_coefficients, x_len);
+  }
+}
+
+fn truncate_zero_tail<F: Zeroize + PrimeField>(coeffs: &mut Box<[F]>, len: usize) {
+  if coeffs.len() <= len {
+    return;
+  }
+  for coeff in coeffs.iter().skip(len) {
+    debug_assert_eq!(*coeff, F::ZERO);
+  }
+  let mut shortened = Box::from(&coeffs[.. len]);
+  core::mem::swap(coeffs, &mut shortened);
+  shortened.zeroize();
+}
+
+impl<F: Zeroize + PrimeField> Poly<F> {
   /// Normalize the `y^0 x^1` coefficient to `1`.
   ///
   /// This returns `None` if there is no `y^0 x^1` coefficient to normalize or if its `0`.

@@ -5,14 +5,14 @@
 #![allow(non_snake_case)]
 
 extern crate alloc;
-use core::{borrow::Borrow, ops::Add as _};
+use core::ops::Add as _;
 use alloc::{boxed::Box, vec, vec::Vec};
 
 use subtle::{Choice, CtOption, ConditionallySelectable, ConstantTimeEq, ConstantTimeGreater as _};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use group::{
-  ff::{Field, PrimeField, PrimeFieldBits, BatchInvert as _},
+  ff::{Field as _, PrimeField, PrimeFieldBits, BatchInvert as _},
   Group,
 };
 
@@ -20,7 +20,7 @@ mod barycentric;
 pub use barycentric::Interpolator;
 
 mod divisor;
-use divisor::{SmallDivisor, Removed, Divisor};
+use divisor::{SmallDivisor, Removed, Divisor, stored_divisor_degree};
 
 mod ec;
 pub use ec::{Projective, XyPoint};
@@ -48,14 +48,23 @@ pub trait DivisorCurve: Group + ConstantTimeEq + ConditionallySelectable + Zeroi
   /// The B in the curve equation `y^2 = x^3 + A x + B`.
   fn b() -> Self::FieldElement;
 
-  /// The type representing an interpolator which has been borrowed.
-  type BorrowedInterpolator: Borrow<Interpolator<Self>>;
-  /// Precomputed interpolator required for interpolating a divisor representing a scalar
-  /// multiplication.
+  /// Degree of the interpolator [`Self::interpolator_for_scalar_mul`] builds.
   ///
-  /// This is `Interpolator::<Self>::new`, of a degree sufficient for `Self::Scalar::NUM_BITS + 1`
-  /// points, ideally built once.
-  fn interpolator_for_scalar_mul() -> Self::BorrowedInterpolator;
+  /// A scalar multiplication's divisor interpolates `Scalar::NUM_BITS + 1` points. The
+  /// degree is that of `A` after the same merges `new_divisor` performs. `interpolate`
+  /// refuses a divisor whose stored degree is greater, and a polynomial of this degree
+  /// needs this many points past the constant term.
+  fn scalar_mul_interpolator_degree() -> usize {
+    let scalar_bits =
+      usize::try_from(Self::Scalar::NUM_BITS).expect("the scalar field's bit length fits in usize");
+    // One point for `-sG`, and one for each bit of the decomposition.
+    stored_divisor_degree(scalar_bits + 1).0
+  }
+
+  /// The interpolator for a scalar multiplication's divisor, built once.
+  ///
+  /// The same value in every feature set. A `no_std` build does not rebuild it per call.
+  fn interpolator_for_scalar_mul() -> &'static Interpolator<Self>;
 
   /// Convert a point to its affine coordinates.
   ///
@@ -324,32 +333,6 @@ pub fn new_divisor<C: DivisorCurve>(
     divs.push(Divisor::<C::FieldElement>::from_small(line, domain));
   }
 
-  // Our Poly algorithm is leaky and will create an excessive amount of y x**j and x**j
-  // coefficients which are zero, yet as our implementation is constant time, still come with
-  // an immense performance cost. This code truncates the coefficients we know are zero.
-  let trim = |divisor: &mut Poly<_>, points_len: usize| {
-    // We should only be trimming divisors reduced by the modulus
-    debug_assert!(divisor.yx_coefficients.len() <= 1);
-    if divisor.yx_coefficients.len() == 1 {
-      let truncate_to = points_len.div_ceil(2).saturating_sub(2);
-      for coeff in divisor.yx_coefficients[0].iter().skip(truncate_to) {
-        debug_assert_eq!(*coeff, <C::FieldElement as Field>::ZERO);
-      }
-      let mut yx_coefficients = Box::from(&divisor.yx_coefficients[0][.. truncate_to]);
-      core::mem::swap(&mut divisor.yx_coefficients[0], &mut yx_coefficients);
-      yx_coefficients.zeroize();
-    }
-    {
-      let truncate_to = points_len / 2;
-      for coeff in divisor.x_coefficients.iter().skip(truncate_to) {
-        debug_assert_eq!(*coeff, <C::FieldElement as Field>::ZERO);
-      }
-      let mut x_coefficients = Box::from(&divisor.x_coefficients[.. truncate_to]);
-      core::mem::swap(&mut divisor.x_coefficients, &mut x_coefficients);
-      x_coefficients.zeroize();
-    }
-  };
-
   // Pair them off until only one remains
   while divs.len() > 1 {
     let mut next_divs = vec![];
@@ -370,10 +353,13 @@ pub fn new_divisor<C: DivisorCurve>(
     divs = next_divs;
   }
 
-  // Return the unified divisor
+  // Return the unified divisor.
+  // Interpolation returns one coefficient per domain point. A divisor of `points_len`
+  // points is shorter, and the high coefficients are zero. Drop that tail here, not
+  // between merges: the merges run on evaluations, which do not grow zero coefficients.
   let divisor = divs.remove(0);
   let mut divisor = divisor_to_poly::<C>(&divisor, interpolator)?;
-  trim(&mut divisor, points_len);
+  divisor.trim_to_point_count(points_len);
   Some(divisor)
 }
 
@@ -578,7 +564,7 @@ impl<F: Zeroize + PrimeFieldBits> ScalarDecomposition<F> {
     }
 
     // Create a divisor out of the points
-    let res = new_divisor::<C>(&divisor_points, C::interpolator_for_scalar_mul().borrow()).unwrap();
+    let res = new_divisor::<C>(&divisor_points, C::interpolator_for_scalar_mul()).unwrap();
     divisor_points.zeroize();
     res
   }
@@ -594,10 +580,9 @@ mod ed25519 {
 
   use dalek_ff_group::{FieldElement, EdwardsPoint};
 
-  use crate::{Projective, Interpolator};
+  use std_shims::sync::LazyLock;
 
-  /// The degree of the interpolator for a scalar multiplication's divisor.
-  const SCALAR_MUL_INTERPOLATOR_DEGREE: usize = 128;
+  use crate::{Projective, Interpolator};
 
   impl crate::DivisorCurve for EdwardsPoint {
     type FieldElement = FieldElement;
@@ -618,21 +603,10 @@ mod ed25519 {
       ))
     }
 
-    // With `std`, the interpolator is built once. Without it, this crate has no lock to build it
-    // behind, so each call builds its own.
-    #[cfg(feature = "std")]
-    type BorrowedInterpolator = &'static Interpolator<Self>;
-    #[cfg(feature = "std")]
-    fn interpolator_for_scalar_mul() -> Self::BorrowedInterpolator {
-      static PRECOMPUTE: std::sync::LazyLock<Interpolator<EdwardsPoint>> =
-        std::sync::LazyLock::new(|| Interpolator::new(SCALAR_MUL_INTERPOLATOR_DEGREE));
+    fn interpolator_for_scalar_mul() -> &'static Interpolator<Self> {
+      static PRECOMPUTE: LazyLock<Interpolator<EdwardsPoint>> =
+        LazyLock::new(|| Interpolator::new(EdwardsPoint::scalar_mul_interpolator_degree()));
       &PRECOMPUTE
-    }
-    #[cfg(not(feature = "std"))]
-    type BorrowedInterpolator = Interpolator<Self>;
-    #[cfg(not(feature = "std"))]
-    fn interpolator_for_scalar_mul() -> Self::BorrowedInterpolator {
-      Interpolator::new(SCALAR_MUL_INTERPOLATOR_DEGREE)
     }
 
     // https://www.ietf.org/archive/id/draft-ietf-lwig-curve-representations-02.pdf E.2

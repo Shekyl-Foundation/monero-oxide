@@ -3,12 +3,11 @@
 //! It is complete wherever its long division is defined, and it shares no arithmetic with the
 //! evaluation-form calculator, so the tests use it as the reference that calculator must match.
 
-use alloc::{boxed::Box, vec};
+use alloc::vec;
 
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq as _};
-use zeroize::Zeroize as _;
 
-use group::ff::Field;
+use group::ff::Field as _;
 
 use crate::{DivisorCurve, Poly};
 
@@ -183,32 +182,6 @@ pub(crate) fn new_divisor<C: DivisorCurve>(points: &[C]) -> Option<Poly<C::Field
     divs.push((2, a + b.unwrap_or_else(C::identity), line::<C>(a, b.unwrap_or(-a))));
   }
 
-  // Our Poly algorithm is leaky and will create an excessive amount of y x**j and x**j
-  // coefficients which are zero, yet as our implementation is constant time, still come with
-  // an immense performance cost. This code truncates the coefficients we know are zero.
-  let trim = |divisor: &mut Poly<_>, points_len: usize| {
-    // We should only be trimming divisors reduced by the modulus
-    debug_assert!(divisor.yx_coefficients.len() <= 1);
-    if divisor.yx_coefficients.len() == 1 {
-      let truncate_to = points_len.div_ceil(2).saturating_sub(2);
-      for coeff in divisor.yx_coefficients[0].iter().skip(truncate_to) {
-        debug_assert_eq!(*coeff, <C::FieldElement as Field>::ZERO);
-      }
-      let mut yx_coefficients = Box::from(&divisor.yx_coefficients[0][.. truncate_to]);
-      core::mem::swap(&mut divisor.yx_coefficients[0], &mut yx_coefficients);
-      yx_coefficients.zeroize();
-    }
-    {
-      let truncate_to = points_len / 2;
-      for coeff in divisor.x_coefficients.iter().skip(truncate_to) {
-        debug_assert_eq!(*coeff, <C::FieldElement as Field>::ZERO);
-      }
-      let mut x_coefficients = Box::from(&divisor.x_coefficients[.. truncate_to]);
-      core::mem::swap(&mut divisor.x_coefficients, &mut x_coefficients);
-      x_coefficients.zeroize();
-    }
-  };
-
   // Pair them off until only one remains
   while divs.len() > 1 {
     let mut next_divs = vec![];
@@ -226,7 +199,8 @@ pub(crate) fn new_divisor<C: DivisorCurve>(points: &[C]) -> Option<Poly<C::Field
       let mut denominator = line::<C>(a, -a).mul_mod(&line::<C>(b, -b), &mut modulus);
       let (mut q, r) = numerator.div_rem(&mut denominator);
       debug_assert!(bool::from(r.is_zero()));
-      trim(&mut q, 1 + points);
+      // Multiplication keeps a zero tail, and the arithmetic still walks it.
+      q.trim_to_point_count(1 + points);
       next_divs.push((points, a + b, q));
     }
 
@@ -235,6 +209,6 @@ pub(crate) fn new_divisor<C: DivisorCurve>(points: &[C]) -> Option<Poly<C::Field
 
   // Return the unified divisor
   let (_points, _point, mut divisor) = divs.remove(0);
-  trim(&mut divisor, points_len);
+  divisor.trim_to_point_count(points_len);
   Some(divisor)
 }

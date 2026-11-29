@@ -1,5 +1,3 @@
-use core::borrow::Borrow as _;
-
 use rand_core::OsRng;
 
 use group::{
@@ -14,8 +12,9 @@ mod poly;
 
 /// Create a divisor with the evaluation-form calculator, as the prover does.
 fn fast_divisor<C: DivisorCurve>(points: &[C]) -> Option<Poly<C::FieldElement>> {
+  let interpolator = testing::interpolator_for_point_count::<C>(points.len());
   let points = points.iter().copied().map(C::XyPoint::from).collect::<Vec<_>>();
-  new_divisor::<C>(&points, C::interpolator_for_scalar_mul().borrow())
+  new_divisor::<C>(&points, &interpolator)
 }
 
 // Equation 4 in the security proofs
@@ -62,18 +61,13 @@ fn test_divisor<C: DivisorCurve>() {
     // Create the divisor
     let divisor = fast_divisor::<C>(&points).unwrap();
 
-    // For a divisor interpolating 256 points, as one does when interpreting a 255-bit discrete log
-    // with the result of its scalar multiplication against a fixed generator, the lengths of the
-    // yx/x coefficients shouldn't supersede the following bounds
-    assert!(C::Scalar::NUM_BITS < 256);
-    assert!((divisor.yx_coefficients.first().map(|slice| slice.len()).unwrap_or(0)) <= 126);
-    assert!((divisor.x_coefficients.len() - 1) <= 127);
-    assert!(
-      (1 + divisor.yx_coefficients.first().map(|slice| slice.len()).unwrap_or(0) +
-        (divisor.x_coefficients.len() - 1) +
-        1) <=
-        255
-    );
+    // The trimmed lengths are the divisor's, for this many points. The total still fits the
+    // circuit row, which has room for 255 coefficients.
+    let (x_len, yx_len) = Poly::<C::FieldElement>::divisor_coefficient_lengths(points.len());
+    let yx_actual = divisor.yx_coefficients.first().map(|slice| slice.len()).unwrap_or(0);
+    assert_eq!(divisor.x_coefficients.len(), x_len);
+    assert_eq!(yx_actual, yx_len);
+    assert!(1 + yx_actual + x_len.saturating_sub(1) < 255);
 
     // Decide challgenges
     let c0 = C::random(&mut OsRng);
@@ -212,6 +206,24 @@ fn ed25519_point_with_x(wei_x: FieldElement) -> Option<EdwardsPoint> {
 }
 
 #[test]
+fn stored_degree_is_half_the_points_rounded_up() {
+  use group::ff::PrimeField as _;
+
+  for points in 2 .. 512 {
+    let (a_degree, b_degree) = crate::divisor::stored_divisor_degree(points);
+    let half = points.div_ceil(2);
+    assert_eq!(a_degree, half, "{points} points");
+    assert_eq!(b_degree, half - 1, "{points} points");
+  }
+  let scalar_points =
+    usize::try_from(<EdwardsPoint as group::Group>::Scalar::NUM_BITS).unwrap() + 1;
+  assert_eq!(
+    EdwardsPoint::scalar_mul_interpolator_degree(),
+    crate::divisor::stored_divisor_degree(scalar_points).0
+  );
+}
+
+#[test]
 fn test_divisor_ed25519() {
   // Since we're implementing Wei25519 ourselves, check the isomorphism works as expected
   {
@@ -244,11 +256,7 @@ fn test_divisor_ed25519() {
     }
   }
 
-  testing::assert_evaluation_points_are_off_curve::<EdwardsPoint>();
-  for _ in 0 .. 8 {
-    testing::assert_scalar_mul_matches_reference::<EdwardsPoint>(&mut OsRng);
-  }
-  testing::assert_complete_where_consecutive_integers_are_not(&mut OsRng, ed25519_point_with_x);
+  testing::assert_calculator_on_curve(&mut OsRng, ed25519_point_with_x);
 
   test_same_point::<EdwardsPoint>();
   test_subset_sum_to_infinity::<EdwardsPoint>();

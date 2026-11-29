@@ -1,5 +1,5 @@
 use core::ops::Div;
-use alloc::{boxed::Box, vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 
 use subtle::{Choice, ConditionallySelectable, CtOption};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -85,6 +85,57 @@ impl<F: PrimeField + Zeroize> SmallDivisor<F> {
   }
 }
 
+/// Degrees `(A, B)` of the line through two points: `A` is linear, `B` is a constant.
+const LINE_DEGREES: (usize, usize) = (1, 0);
+
+/// Degree of `(x - x_1)(x - x_2)`, the two points one merge removes.
+const REMOVED_POINT_PAIR_DEGREE: usize = 2;
+
+/// Degrees of `A` and `B` after multiplying two divisors and reducing by the curve equation.
+///
+/// `f1 * f2 = A1 A2 + (x^3 + a x + b) B1 B2 - y (A1 B2 + A2 B1)`, so
+/// `deg(A) = max(A1 + A2, 3 + B1 + B2)` and `deg(B) = max(A1 + B2, A2 + B1)`.
+pub(crate) fn degrees_after_mul(
+  (a1, b1): (usize, usize),
+  (a2, b2): (usize, usize),
+) -> (usize, usize) {
+  ((a1 + a2).max(3 + b1 + b2), (a1 + b2).max(a2 + b1))
+}
+
+/// Degrees after one merge: multiply the two divisors, multiply by the line, divide out the pair.
+pub(crate) fn degrees_after_merge(left: (usize, usize), right: (usize, usize)) -> (usize, usize) {
+  let with_line = degrees_after_mul(degrees_after_mul(left, right), LINE_DEGREES);
+  (
+    with_line.0.checked_sub(REMOVED_POINT_PAIR_DEGREE).expect("merge degree underflow for A"),
+    with_line.1.checked_sub(REMOVED_POINT_PAIR_DEGREE).expect("merge degree underflow for B"),
+  )
+}
+
+/// Stored `(degree of A, degree of B)` after the same pairing `new_divisor` uses.
+///
+/// `point_count` lines start at [`LINE_DEGREES`], grouped by `ceil(point_count / 2)`.
+/// Each round carries the odd divisor and merges the rest from the end. For every
+/// count from 2 up, this is `(ceil(point_count / 2), ceil(point_count / 2) - 1)`.
+/// The test of that closed form is what notices a change to the recurrence.
+pub(crate) fn stored_divisor_degree(point_count: usize) -> (usize, usize) {
+  let mut degrees = vec![LINE_DEGREES; point_count.div_ceil(2)];
+  if degrees.is_empty() {
+    return (0, 0);
+  }
+  while degrees.len() > 1 {
+    let mut next = Vec::with_capacity(degrees.len().div_ceil(2));
+    if degrees.len() % 2 == 1 {
+      next.push(degrees.pop().expect("the odd divisor was just counted"));
+    }
+    while let Some(left) = degrees.pop() {
+      let right = degrees.pop().expect("divisors are paired");
+      next.push(degrees_after_merge(left, right));
+    }
+    degrees = next;
+  }
+  degrees.pop().expect("a non-empty divisor list has its last degree")
+}
+
 /// A function `f(x, y) = A(x) - yB(x)`.
 ///
 /// `A` and `B` are represented as a sufficient amount of evaluations from them to perform
@@ -141,6 +192,7 @@ impl<F: PrimeField + Zeroize> Divisor<F> {
     let SmallDivisor { x_coefficient, zero_coefficient, y_coefficient } = small;
     let a = Evals::from_degree_1(x_coefficient, zero_coefficient, domain);
     let b = Evals::from_degree_0(y_coefficient, domain);
+    debug_assert_eq!((a.degree, b.degree), LINE_DEGREES);
     Self { a, b }
   }
 
@@ -162,16 +214,7 @@ impl<F: PrimeField + Zeroize> Divisor<F> {
     other_a_degree: usize,
     other_b_degree: usize,
   ) -> (usize, usize) {
-    // f1 * f2 = A1A2 - y(A1B2 + A2B1) + (x^3 + ax + b) B1B2
-    // A = A1A2 + (x^3 + ax + b) B1B2
-    // B = A1B2 + A2B1
-    // deg(A) = max(A1 + A2, 3 + B1 + B2)
-    // deg(B) = max(A1 + B2, A2 + B1)
-    let (a1, b1) = (self.a.degree, self.b.degree);
-    let (a2, b2) = (other_a_degree, other_b_degree);
-    let a = (a1 + a2).max(3 + b1 + b2);
-    let b = (a1 + b2).max(a2 + b1);
-    (a, b)
+    degrees_after_mul((self.a.degree, self.b.degree), (other_a_degree, other_b_degree))
   }
 
   fn mul_mod(mut self, rhs: &Self, modulus: &Evals<F>) -> Self {
@@ -204,35 +247,6 @@ impl<F: PrimeField + Zeroize> Divisor<F> {
     self
   }
 
-  fn mul_mod_small(
-    mut self,
-    rhs: SmallDivisor<F>,
-    modulus: &Evals<F>,
-    domain: &EvaluationDomain<F>,
-  ) -> Self {
-    debug_assert_eq!(self.a.len(), self.b.len());
-    debug_assert_eq!(self.a.len(), domain.points().len());
-
-    let degree_after_multiplication = self.degree_after_multiplication(1, 0);
-    let b2 = rhs.y_coefficient;
-    for (i, point) in domain.points().iter().enumerate() {
-      let a2 = (rhs.x_coefficient * point) + rhs.zero_coefficient;
-      let modulus = modulus.evals[i];
-      let (a1, b1) = self.ab_mut(i);
-      let a1a2 = *a1 * a2;
-      let b1b2 = *b1 * b2;
-      // (A1+B1)(A2+B2)
-      let cross = (*a1 + *b1) * (a2 + b2);
-      let b = cross - (a1a2 + b1b2);
-      let a = a1a2 + b1b2 * modulus;
-      *a1 = a;
-      *b1 = b;
-    }
-    self.a.degree = degree_after_multiplication.0;
-    self.b.degree = degree_after_multiplication.1;
-    self
-  }
-
   /// Remove 2 points by dividing by `(x - x1) * (x - x2)`.
   fn remove_diff(self, removed: [Removed<F>; 2], domain: &EvaluationDomain<F>) -> Self {
     debug_assert_eq!(self.a.len(), self.b.len());
@@ -240,7 +254,10 @@ impl<F: PrimeField + Zeroize> Divisor<F> {
 
     let [x1, x2] = removed;
     let evals = domain.points().iter().map(|point| x1.factor(*point) * x2.factor(*point)).collect();
-    self / Evals { evals, degree: 2 }
+    // Both factors are linear when both points are present. A missing point contributes
+    // the constant `1` (`Removed::factor`), so this overstates that denominator. The
+    // counter stays constant so the degree does not depend on which points were present.
+    self / Evals { evals, degree: REMOVED_POINT_PAIR_DEGREE }
   }
 
   pub(super) fn merge(
@@ -251,7 +268,8 @@ impl<F: PrimeField + Zeroize> Divisor<F> {
     domain: &EvaluationDomain<F>,
   ) -> Self {
     let [d0, d1] = divisors;
-    let numerator = d0.mul_mod(&d1, modulus).mul_mod_small(small, modulus, domain);
+    let line = Self::from_small(small, domain);
+    let numerator = d0.mul_mod(&d1, modulus).mul_mod(&line, modulus);
     numerator.remove_diff(removed, domain)
   }
 

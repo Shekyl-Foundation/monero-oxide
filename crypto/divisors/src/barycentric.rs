@@ -105,18 +105,6 @@ impl<F: PrimeField> EvaluationDomain<F> {
     Self(points.into_boxed_slice())
   }
 
-  /// The domain `0 .. size`, regardless of any curve.
-  ///
-  /// The calculator is NOT complete over this domain. It exists for the tests to demonstrate so.
-  #[cfg(any(test, feature = "testing"))]
-  pub(crate) fn consecutive(size: usize) -> Self {
-    Self(
-      core::iter::successors(Some(F::ZERO), |prev| Some(*prev + F::ONE))
-        .take(size)
-        .collect::<Box<[_]>>(),
-    )
-  }
-
   pub(crate) fn points(&self) -> &[F] {
     &self.0
   }
@@ -217,12 +205,6 @@ impl<C: DivisorCurve> Interpolator<C> {
   /// elements which aren't the `x` coordinate of a point on the curve.
   pub fn new(degree: usize) -> Self {
     Self(Lagrange::over(EvaluationDomain::off_curve(C::a(), C::b(), degree + 1)))
-  }
-
-  /// An interpolator over the domain `0 ..= degree`, over which the calculator is NOT complete.
-  #[cfg(any(test, feature = "testing"))]
-  pub(crate) fn over_consecutive(degree: usize) -> Self {
-    Self(Lagrange::over(EvaluationDomain::consecutive(degree + 1)))
   }
 
   pub(super) fn degree(&self) -> usize {
