@@ -6,7 +6,7 @@ use multiexp::multiexp_vartime;
 use ciphersuite::{group::Group as _, Ciphersuite};
 use dalek_ff_group::Ed25519;
 use helioselene::{Selene, Helios};
-use ec_divisors::ScalarDecomposition;
+use ec_divisors::{DivisorError, ScalarDecomposition};
 
 use crate::{*, tree::hash_grow};
 
@@ -571,6 +571,21 @@ fn input_with_h_pqc(
   let mut input = output_blinds.blind(output).unwrap();
   input.set_extra_leaf_scalars(vec![h_pqc]);
   input
+}
+
+#[test]
+fn a_blind_names_why_its_divisor_is_unusable() {
+  let scalar =
+    || ScalarDecomposition::new(<Ed25519 as Ciphersuite>::F::random(&mut OsRng)).unwrap();
+  let identity = <Ed25519 as Ciphersuite>::G::identity();
+  assert_eq!(
+    OBlind::new(identity, scalar()).err(),
+    Some(UnusableDivisor::Divisor(DivisorError::IdentityPoint))
+  );
+  assert_eq!(
+    IBlind::new(<Ed25519 as Ciphersuite>::G::generator(), identity, scalar()).err(),
+    Some(UnusableDivisor::Divisor(DivisorError::IdentityPoint))
+  );
 }
 
 #[test]

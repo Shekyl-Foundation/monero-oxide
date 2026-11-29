@@ -6,12 +6,15 @@ use group::{
 };
 use dalek_ff_group::{EdwardsPoint, FieldElement};
 
-use crate::{DivisorCurve, Poly, new_divisor, reference::slope_intercept, testing};
+use crate::{
+  DivisorCurve, DivisorError, Poly, degree::DegreeBounds, new_divisor, reference::slope_intercept,
+  testing,
+};
 
 mod poly;
 
 /// Create a divisor with the evaluation-form calculator, as the prover does.
-fn fast_divisor<C: DivisorCurve>(points: &[C]) -> Option<Poly<C::FieldElement>> {
+fn fast_divisor<C: DivisorCurve>(points: &[C]) -> Result<Poly<C::FieldElement>, DivisorError> {
   let interpolator = testing::interpolator_for_point_count::<C>(points.len());
   let points = points.iter().copied().map(C::XyPoint::from).collect::<Vec<_>>();
   new_divisor::<C>(&points, &interpolator)
@@ -63,7 +66,8 @@ fn test_divisor<C: DivisorCurve>() {
 
     // The trimmed lengths are the divisor's, for this many points. The total still fits the
     // circuit row, which has room for 255 coefficients.
-    let (x_len, yx_len) = Poly::<C::FieldElement>::divisor_coefficient_lengths(points.len());
+    let bounds = DegreeBounds::for_points(points.len());
+    let (x_len, yx_len) = (bounds.a(), bounds.b().unwrap_or(0));
     let yx_actual = divisor.yx_coefficients.first().map(|slice| slice.len()).unwrap_or(0);
     assert_eq!(divisor.x_coefficients.len(), x_len);
     assert_eq!(yx_actual, yx_len);
@@ -206,21 +210,58 @@ fn ed25519_point_with_x(wei_x: FieldElement) -> Option<EdwardsPoint> {
 }
 
 #[test]
-fn stored_degree_is_half_the_points_rounded_up() {
-  use group::ff::PrimeField as _;
-
+fn degree_bounds_follow_the_pole_order() {
+  // `2 deg(A) <= n` and `3 + 2 deg(B) <= n`, for every amount of points a divisor may have
   for points in 2 .. 512 {
-    let (a_degree, b_degree) = crate::divisor::stored_divisor_degree(points);
-    let half = points.div_ceil(2);
-    assert_eq!(a_degree, half, "{points} points");
-    assert_eq!(b_degree, half - 1, "{points} points");
+    let bounds = DegreeBounds::for_points(points);
+    assert!(2 * bounds.a() <= points);
+    assert!(2 * (bounds.a() + 1) > points, "{points} points: the bound on A isn't tight");
+    match bounds.b() {
+      Some(b) => {
+        assert!((3 + (2 * b)) <= points);
+        assert!((3 + (2 * (b + 1))) > points, "{points} points: the bound on B isn't tight");
+      }
+      None => assert!(points < 3, "{points} points have a non-zero B"),
+    }
+    assert_eq!(bounds.evaluations(), bounds.a() + 1);
   }
-  let scalar_points =
-    usize::try_from(<EdwardsPoint as group::Group>::Scalar::NUM_BITS).unwrap() + 1;
-  assert_eq!(
-    EdwardsPoint::scalar_mul_interpolator_degree(),
-    crate::divisor::stored_divisor_degree(scalar_points).0
-  );
+}
+
+/// A polynomial shaped as a divisor is, with every coefficient one.
+fn poly_of_ones(x_len: usize, yx_len: usize) -> Poly<FieldElement> {
+  Poly {
+    y_coefficients: vec![FieldElement::ONE].into_boxed_slice(),
+    yx_coefficients: vec![vec![FieldElement::ONE; yx_len].into_boxed_slice()],
+    x_coefficients: vec![FieldElement::ONE; x_len].into_boxed_slice(),
+    zero_coefficient: FieldElement::ONE,
+  }
+}
+
+#[test]
+fn the_trim_refuses_a_non_zero_coefficient_past_the_bound() {
+  // Five points: `deg A <= 2` and `deg B <= 1`
+  let bounds = DegreeBounds::for_points(5);
+  assert_eq!((bounds.a(), bounds.b()), (2, Some(1)));
+
+  // Zeros past the bounds are dropped
+  let mut padded = poly_of_ones(2, 1);
+  padded.x_coefficients = vec![FieldElement::ONE, FieldElement::ONE, FieldElement::ZERO].into();
+  padded.yx_coefficients[0] = vec![FieldElement::ONE, FieldElement::ZERO].into();
+  let trimmed = padded.trimmed_to(bounds).expect("only zeros were past the bounds");
+  assert_eq!(trimmed.x_coefficients.len(), 2);
+  assert_eq!(trimmed.yx_coefficients[0].len(), 1);
+
+  // A non-zero coefficient past either bound is refused
+  assert!(poly_of_ones(3, 1).trimmed_to(bounds).is_none(), "a non-zero x^3 was dropped");
+  assert!(poly_of_ones(2, 2).trimmed_to(bounds).is_none(), "a non-zero y x^2 was dropped");
+
+  // Two points have no `B`, so a non-zero `y` is past the bound
+  let bounds = DegreeBounds::for_points(2);
+  assert_eq!(bounds.b(), None);
+  let mut without_y = poly_of_ones(1, 0);
+  without_y.y_coefficients = vec![FieldElement::ZERO].into();
+  assert!(without_y.trimmed_to(bounds).is_some(), "a divisor without `B` was refused");
+  assert!(poly_of_ones(1, 0).trimmed_to(bounds).is_none(), "a non-zero y was dropped");
 }
 
 #[test]
