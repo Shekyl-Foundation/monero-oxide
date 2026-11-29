@@ -13,8 +13,8 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroize;
 
 use crate::{
-  DivisorCurve, Interpolator, Poly, ScalarDecomposition, degree::DegreeBounds, new_divisor,
-  reference, scalar_mul_point_count,
+  DivisorCurve, DivisorError, Interpolator, Poly, ScalarDecomposition, degree::DegreeBounds,
+  new_divisor, reference, scalar_mul_point_count,
 };
 
 /// The scalar-multiplication interpolator when it is large enough, otherwise one built
@@ -33,7 +33,7 @@ pub(crate) fn interpolator_for_point_count<C: DivisorCurve>(
 fn calculate<C: DivisorCurve>(
   points: &[C],
   interpolator: &Interpolator<C>,
-) -> Option<Poly<C::FieldElement>> {
+) -> Result<Poly<C::FieldElement>, DivisorError> {
   let points = points.iter().copied().map(C::XyPoint::from).collect::<Vec<_>>();
   new_divisor::<C>(&points, interpolator)
 }
@@ -137,10 +137,36 @@ pub fn assert_refuses_more_points_than_the_interpolator_holds<C: DivisorCurve>(
   assert!(same_poly(&calculated, &reference), "the calculator's divisor isn't the reference's");
 
   let past_capacity = random_points_summing_to_identity::<C>(rng, capacity + 1);
-  assert!(
-    calculate(&past_capacity, interpolator).is_none(),
+  assert_eq!(
+    calculate(&past_capacity, interpolator).err(),
+    Some(DivisorError::MorePointsThanInterpolatorHolds),
     "the calculator accepted more points than its interpolator holds"
   );
+}
+
+/// Assert `new_divisor` names the cause when it refuses points, and that a scalar multiplication
+/// by the point at infinity is refused as an identity point.
+pub fn assert_refuses_invalid_points<C>(rng: &mut (impl RngCore + CryptoRng))
+where
+  C: Zeroize + DivisorCurve,
+  C::Scalar: Zeroize + PrimeFieldBits,
+{
+  let interpolator = C::interpolator_for_scalar_mul();
+  let refusal = |points: &[C]| calculate(points, interpolator).err();
+
+  assert_eq!(refusal(&[]), Some(DivisorError::NoPoints));
+
+  let point = C::random(&mut *rng);
+  assert_eq!(refusal(&[point]), Some(DivisorError::NotSummingToIdentity));
+  assert_eq!(refusal(&[point, point]), Some(DivisorError::NotSummingToIdentity));
+
+  assert_eq!(refusal(&[C::identity()]), Some(DivisorError::IdentityPoint));
+  assert_eq!(refusal(&[point, -point, C::identity()]), Some(DivisorError::IdentityPoint));
+  // Where both hold, the identity point is named
+  assert_eq!(refusal(&[point, C::identity()]), Some(DivisorError::IdentityPoint));
+
+  let scalar = ScalarDecomposition::new(C::Scalar::random(&mut *rng)).unwrap();
+  assert_eq!(scalar.scalar_mul_divisor(C::identity()).err(), Some(DivisorError::IdentityPoint));
 }
 
 /// `(p - 1) / 2`, as little-endian limbs, for the field's modulus `p`.
@@ -233,8 +259,8 @@ pub fn assert_complete_where_consecutive_integers_are_not<C: DivisorCurve>(
   assert!(same_poly(&calculated, &reference), "the calculator's divisor isn't the reference's");
 }
 
-/// The off-curve domain, scalar-multiplication divisors, several point counts, and one
-/// point set whose removed `x` lies in `0 ..= degree`.
+/// The off-curve domain, scalar-multiplication divisors, several point counts, the refusals, and
+/// one point set whose removed `x` lies in `0 ..= degree`.
 pub fn assert_calculator_on_curve<C>(
   rng: &mut (impl RngCore + CryptoRng),
   point_with_x: impl Fn(C::FieldElement) -> Option<C>,
@@ -256,5 +282,6 @@ pub fn assert_calculator_on_curve<C>(
   }
 
   assert_refuses_more_points_than_the_interpolator_holds::<C>(rng);
+  assert_refuses_invalid_points::<C>(rng);
   assert_complete_where_consecutive_integers_are_not(rng, point_with_x);
 }

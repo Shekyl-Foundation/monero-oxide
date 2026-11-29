@@ -278,15 +278,57 @@ fn divisor_to_poly<C: DivisorCurve>(
   Poly { y_coefficients, yx_coefficients, x_coefficients, zero_coefficient }
 }
 
+/// Why [`new_divisor`] or [`ScalarDecomposition::scalar_mul_divisor`] built no divisor.
+///
+/// Every case but [`DivisorError::DegreeBoundExceeded`] is a property of the input.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DivisorError {
+  /// No points were passed in.
+  NoPoints,
+  /// The points don't sum to the point at infinity.
+  NotSummingToIdentity,
+  /// A point was the point at infinity.
+  IdentityPoint,
+  /// There are more points than the interpolator holds.
+  MorePointsThanInterpolatorHolds,
+  /// The divisor calculated has a non-zero coefficient past the degree its amount of points
+  /// bounds it to.
+  ///
+  /// No divisor has one. This is a fault (a miscompilation, a hardware error, or a bug), never a
+  /// property of the input, and calculating again from other input is no remedy for it.
+  DegreeBoundExceeded,
+}
+
+impl core::fmt::Display for DivisorError {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.write_str(match self {
+      DivisorError::NoPoints => "no points were passed in",
+      DivisorError::NotSummingToIdentity => "the points don't sum to the point at infinity",
+      DivisorError::IdentityPoint => "a point was the point at infinity",
+      DivisorError::MorePointsThanInterpolatorHolds => {
+        "there are more points than the interpolator holds"
+      }
+      DivisorError::DegreeBoundExceeded => {
+        "the divisor has a non-zero coefficient past its degree bound, a fault"
+      }
+    })
+  }
+}
+
+impl core::error::Error for DivisorError {}
+
 /// Create a divisor interpolating the following points.
 ///
-/// Returns None if:
-///   - No points were passed in
-///   - The points don't sum to the point at infinity
-///   - A passed in point was the point at infinity
-///   - There are more points than the interpolator was built for
+/// Returns an error, in variable time, if:
+///   - No points were passed in ([`DivisorError::NoPoints`])
+///   - There are more points than the interpolator holds
+///     ([`DivisorError::MorePointsThanInterpolatorHolds`])
+///   - A passed in point was the point at infinity ([`DivisorError::IdentityPoint`])
+///   - The points don't sum to the point at infinity ([`DivisorError::NotSummingToIdentity`])
 ///   - The divisor has a coefficient past the degree its amount of points bounds it to, which no
-///     divisor does
+///     divisor does ([`DivisorError::DegreeBoundExceeded`], a fault)
+///
+/// Where more than one holds, the first listed is returned.
 ///
 /// If the arguments were valid, this function executes in an amount of time constant to the amount
 /// of points.
@@ -304,25 +346,30 @@ fn divisor_to_poly<C: DivisorCurve>(
 pub fn new_divisor<C: DivisorCurve>(
   points: &[C::XyPoint],
   interpolator: &Interpolator<C>,
-) -> Option<Poly<C::FieldElement>> {
-  // The amount of points is public, so this is decided before any work is done
+) -> Result<Poly<C::FieldElement>, DivisorError> {
+  // The amount of points is public, so these are decided before any work is done
+  if points.is_empty() {
+    return Err(DivisorError::NoPoints);
+  }
   if !interpolator.holds(points.len()) {
-    None?;
+    return Err(DivisorError::MorePointsThanInterpolatorHolds);
   }
 
-  // No points were passed in, this is the point at infinity, or the single point isn't infinity
-  // and accordingly doesn't sum to infinity. All three cause us to return None
-  // Checks a bit other than the first bit is set, meaning this is >= 2
-  let mut invalid_args = (points.len() & (!1)).ct_eq(&0);
+  // A point was the point at infinity
+  let mut identity_point = Choice::from(0);
+  for point in points {
+    identity_point |= point.is_identity();
+  }
   // The points don't sum to the point at infinity
   let sum = points.iter().copied().reduce(C::XyPoint::add).unwrap_or(C::XyPoint::IDENTITY);
-  invalid_args |= !sum.is_identity();
-  // A point was the point at identity
-  for point in points {
-    invalid_args |= point.is_identity();
-  }
-  if bool::from(invalid_args) {
-    None?;
+  let not_summing_to_identity = !sum.is_identity();
+  // Both are evaluated for every input, and only an invalid input branches on which
+  if bool::from(identity_point | not_summing_to_identity) {
+    return Err(if bool::from(identity_point) {
+      DivisorError::IdentityPoint
+    } else {
+      DivisorError::NotSummingToIdentity
+    });
   }
 
   let points_len = points.len();
@@ -364,7 +411,9 @@ pub fn new_divisor<C: DivisorCurve>(
   // Drop them here, not between merges: the merges run on evaluations, which do not grow zero
   // coefficients.
   let divisor = divs.remove(0);
-  divisor_to_poly::<C>(&divisor, interpolator).trimmed_to(DegreeBounds::for_points(points_len))
+  divisor_to_poly::<C>(&divisor, interpolator)
+    .trimmed_to(DegreeBounds::for_points(points_len))
+    .ok_or(DivisorError::DegreeBoundExceeded)
 }
 
 /// The decomposition of a scalar.
@@ -536,15 +585,16 @@ impl<F: Zeroize + PrimeFieldBits> ScalarDecomposition<F> {
   ///
   /// This function executes in constant time with regards to the scalar.
   ///
-  /// This returns `None`, in variable time, if the generator is the point at infinity or if the
-  /// divisor calculated has a coefficient past the degree its amount of points bounds it to, which
-  /// no divisor does.
+  /// This returns an error, in variable time, if the generator is the point at infinity
+  /// ([`DivisorError::IdentityPoint`]) or if the divisor calculated has a coefficient past the
+  /// degree its amount of points bounds it to, which no divisor does
+  /// ([`DivisorError::DegreeBoundExceeded`], a fault).
   ///
   /// This function MAY panic on integer overflow.
   pub fn scalar_mul_divisor<C: Zeroize + DivisorCurve<Scalar = F>>(
     &self,
     generator: C,
-  ) -> Option<Poly<C::FieldElement>> {
+  ) -> Result<Poly<C::FieldElement>, DivisorError> {
     // 1 is used for the resulting point, NUM_BITS is used for the decomposition, and then we store
     // one additional index in a usize for the points we shouldn't write at all (hence the +2)
     let _ = usize::try_from(<C::Scalar as PrimeField>::NUM_BITS + 2)

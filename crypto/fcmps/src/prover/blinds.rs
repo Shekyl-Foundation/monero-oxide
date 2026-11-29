@@ -4,9 +4,39 @@ use zeroize::{Zeroize, Zeroizing};
 
 use ciphersuite::group::ff::PrimeFieldBits;
 
-use ec_divisors::{Poly, DivisorCurve, ScalarDecomposition};
+use ec_divisors::{Poly, DivisorCurve, DivisorError, ScalarDecomposition};
 
 use crate::{Output, Input, FcmpError};
+
+/// Why a blind's divisor is unusable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnusableDivisor {
+  /// The divisor's `x` coefficient is zero, so it can't be normalized.
+  ///
+  /// This is a property of the protocol, which about one scalar in the curve's order has. A blind
+  /// drawn at random has it by chance alone, and a blind drawn again is usable.
+  ZeroXCoefficient,
+  /// The divisor could not be built, for this cause.
+  Divisor(DivisorError),
+}
+
+impl core::fmt::Display for UnusableDivisor {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      UnusableDivisor::ZeroXCoefficient => f.write_str("the divisor's x coefficient is zero"),
+      UnusableDivisor::Divisor(cause) => write!(f, "the divisor could not be built: {cause}"),
+    }
+  }
+}
+
+impl core::error::Error for UnusableDivisor {
+  fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+    match self {
+      UnusableDivisor::ZeroXCoefficient => None,
+      UnusableDivisor::Divisor(cause) => Some(cause),
+    }
+  }
+}
 
 #[derive(Clone, Zeroize)]
 pub(crate) struct ScalarMulAndDivisor<G: DivisorCurve> {
@@ -25,11 +55,17 @@ impl<G: DivisorCurve> ScalarMulAndDivisor<G>
 where
   G::Scalar: Zeroize + PrimeFieldBits,
 {
-  fn new(A: G, scalar: &ScalarDecomposition<G::Scalar>) -> Option<Self> {
+  fn new(A: G, scalar: &ScalarDecomposition<G::Scalar>) -> Result<Self, UnusableDivisor> {
+    // The divisor refuses a generator at the point at infinity, so it is built first
+    let divisor = scalar
+      .scalar_mul_divisor(A)
+      .map_err(UnusableDivisor::Divisor)?
+      .normalize_x_coefficient()
+      .ok_or(UnusableDivisor::ZeroXCoefficient)?;
     let point = Zeroizing::new(A * scalar.scalar());
-    let (x, y) = G::to_xy(*point).expect("zero scalar was decomposed");
-    let divisor = scalar.scalar_mul_divisor(A)?.normalize_x_coefficient()?;
-    Some(ScalarMulAndDivisor { point, x, y, divisor })
+    let (x, y) =
+      G::to_xy(*point).expect("a non-zero multiple of a point not at infinity was at infinity");
+    Ok(ScalarMulAndDivisor { point, x, y, divisor })
   }
 }
 
@@ -47,9 +83,9 @@ impl<G: DivisorCurve> PreparedBlind<G>
 where
   G::Scalar: Zeroize + PrimeFieldBits,
 {
-  fn new(A: G, scalar: ScalarDecomposition<G::Scalar>) -> Option<Self> {
+  fn new(A: G, scalar: ScalarDecomposition<G::Scalar>) -> Result<Self, UnusableDivisor> {
     let scalar_mul_and_divisor = ScalarMulAndDivisor::new(A, &scalar)?;
-    Some(PreparedBlind { scalar, scalar_mul_and_divisor })
+    Ok(PreparedBlind { scalar, scalar_mul_and_divisor })
   }
 }
 
@@ -68,9 +104,9 @@ where
   ///
   /// This will calculate a divisor and is computationally non-trivial.
   ///
-  /// This will return `None` (in variable time) if the divisor wasn't usable. This function
+  /// This will return why (in variable time) if the divisor wasn't usable. This function
   /// otherwise executes in constant time.
-  pub fn new(T: G, scalar: ScalarDecomposition<G::Scalar>) -> Option<Self>
+  pub fn new(T: G, scalar: ScalarDecomposition<G::Scalar>) -> Result<Self, UnusableDivisor>
   where
     G::Scalar: Zeroize + PrimeFieldBits,
   {
@@ -99,12 +135,12 @@ where
   /// This will calculate two divisors (distinct from the other blinds which only calculate one
   /// each) and is computationally non-trivial.
   ///
-  /// This will return `None` (in variable time) if either of the divisors weren't usable. This
+  /// This will return why (in variable time) if either of the divisors weren't usable. This
   /// function otherwise executes in constant time.
-  pub fn new(U: G, V: G, scalar: ScalarDecomposition<G::Scalar>) -> Option<Self> {
+  pub fn new(U: G, V: G, scalar: ScalarDecomposition<G::Scalar>) -> Result<Self, UnusableDivisor> {
     let u = ScalarMulAndDivisor::new(U, &scalar)?;
     let v = ScalarMulAndDivisor::new(V, &scalar)?;
-    Some(IBlind { scalar, u, v })
+    Ok(IBlind { scalar, u, v })
   }
 }
 
@@ -123,9 +159,9 @@ where
   ///
   /// This will calculate a divisor and is computationally non-trivial.
   ///
-  /// This will return `None` (in variable time) if the divisor wasn't usable. This function
+  /// This will return why (in variable time) if the divisor wasn't usable. This function
   /// otherwise executes in constant time.
-  pub fn new(T: G, scalar: ScalarDecomposition<G::Scalar>) -> Option<Self> {
+  pub fn new(T: G, scalar: ScalarDecomposition<G::Scalar>) -> Result<Self, UnusableDivisor> {
     PreparedBlind::new(T, scalar).map(Self)
   }
 }
@@ -145,9 +181,9 @@ where
   ///
   /// This will calculate a divisor and is computationally non-trivial.
   ///
-  /// This will return `None` (in variable time) if the divisor wasn't usable. This function
+  /// This will return why (in variable time) if the divisor wasn't usable. This function
   /// otherwise executes in constant time.
-  pub fn new(G: G, scalar: ScalarDecomposition<G::Scalar>) -> Option<Self> {
+  pub fn new(G: G, scalar: ScalarDecomposition<G::Scalar>) -> Result<Self, UnusableDivisor> {
     PreparedBlind::new(G, scalar).map(Self)
   }
 }
@@ -215,9 +251,9 @@ where
   ///
   /// This will calculate a divisor and is computationally non-trivial.
   ///
-  /// This will return `None` (in variable time) if the divisor wasn't usable. This function
+  /// This will return why (in variable time) if the divisor wasn't usable. This function
   /// otherwise executes in constant time.
-  pub fn new(H: G, scalar: ScalarDecomposition<G::Scalar>) -> Option<Self> {
+  pub fn new(H: G, scalar: ScalarDecomposition<G::Scalar>) -> Result<Self, UnusableDivisor> {
     PreparedBlind::new(H, scalar).map(Self)
   }
 }
