@@ -603,6 +603,7 @@ dependencies = [
  "ff-group-tests",
  "group",
  "hex",
+ "prism-ct-barrier",
  "rand_core",
  "std-shims",
  "subtle",
