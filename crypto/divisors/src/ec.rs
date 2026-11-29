@@ -1,7 +1,7 @@
 #![allow(clippy::many_single_char_names)]
 
 use core::ops::{Add, Neg};
-use std_shims::vec::Vec;
+use alloc::vec::Vec;
 
 use zeroize::Zeroize;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
