@@ -6,7 +6,9 @@ use group::{
 };
 use dalek_ff_group::{EdwardsPoint, FieldElement};
 
-use crate::{DivisorCurve, Poly, new_divisor, reference::slope_intercept, testing};
+use crate::{
+  DivisorCurve, Poly, degree::DegreeBounds, new_divisor, reference::slope_intercept, testing,
+};
 
 mod poly;
 
@@ -63,7 +65,8 @@ fn test_divisor<C: DivisorCurve>() {
 
     // The trimmed lengths are the divisor's, for this many points. The total still fits the
     // circuit row, which has room for 255 coefficients.
-    let (x_len, yx_len) = Poly::<C::FieldElement>::divisor_coefficient_lengths(points.len());
+    let bounds = DegreeBounds::for_points(points.len());
+    let (x_len, yx_len) = (bounds.a(), bounds.b().unwrap_or(0));
     let yx_actual = divisor.yx_coefficients.first().map(|slice| slice.len()).unwrap_or(0);
     assert_eq!(divisor.x_coefficients.len(), x_len);
     assert_eq!(yx_actual, yx_len);
@@ -206,21 +209,21 @@ fn ed25519_point_with_x(wei_x: FieldElement) -> Option<EdwardsPoint> {
 }
 
 #[test]
-fn stored_degree_is_half_the_points_rounded_up() {
-  use group::ff::PrimeField as _;
-
+fn degree_bounds_follow_the_pole_order() {
+  // `2 deg(A) <= n` and `3 + 2 deg(B) <= n`, for every amount of points a divisor may have
   for points in 2 .. 512 {
-    let (a_degree, b_degree) = crate::divisor::stored_divisor_degree(points);
-    let half = points.div_ceil(2);
-    assert_eq!(a_degree, half, "{points} points");
-    assert_eq!(b_degree, half - 1, "{points} points");
+    let bounds = DegreeBounds::for_points(points);
+    assert!(2 * bounds.a() <= points);
+    assert!(2 * (bounds.a() + 1) > points, "{points} points: the bound on A isn't tight");
+    match bounds.b() {
+      Some(b) => {
+        assert!((3 + (2 * b)) <= points);
+        assert!((3 + (2 * (b + 1))) > points, "{points} points: the bound on B isn't tight");
+      }
+      None => assert!(points < 3, "{points} points have a non-zero B"),
+    }
+    assert_eq!(bounds.evaluations(), bounds.a() + 1);
   }
-  let scalar_points =
-    usize::try_from(<EdwardsPoint as group::Group>::Scalar::NUM_BITS).unwrap() + 1;
-  assert_eq!(
-    EdwardsPoint::scalar_mul_interpolator_degree(),
-    crate::divisor::stored_divisor_degree(scalar_points).0
-  );
 }
 
 #[test]

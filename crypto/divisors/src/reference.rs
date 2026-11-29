@@ -9,7 +9,7 @@ use subtle::{Choice, ConditionallySelectable, ConstantTimeEq as _};
 
 use group::ff::Field as _;
 
-use crate::{DivisorCurve, Poly};
+use crate::{DivisorCurve, Poly, degree::DegreeBounds};
 
 /// Calculate the slope and intercept between two points.
 ///
@@ -197,10 +197,12 @@ pub(crate) fn new_divisor<C: DivisorCurve>(points: &[C]) -> Option<Poly<C::Field
       // Merge the two divisors
       let numerator = a_div.mul_mod(&b_div, &mut modulus).mul_mod(&line::<C>(a, b), &mut modulus);
       let mut denominator = line::<C>(a, -a).mul_mod(&line::<C>(b, -b), &mut modulus);
-      let (mut q, r) = numerator.div_rem(&mut denominator);
+      let (q, r) = numerator.div_rem(&mut denominator);
       debug_assert!(bool::from(r.is_zero()));
       // Multiplication keeps a zero tail, and the arithmetic still walks it.
-      q.trim_to_point_count(1 + points);
+      let q = q
+        .trimmed_to(DegreeBounds::for_points(1 + points))
+        .expect("a divisor had a coefficient past its degree bound");
       next_divs.push((points, a + b, q));
     }
 
@@ -208,7 +210,6 @@ pub(crate) fn new_divisor<C: DivisorCurve>(points: &[C]) -> Option<Poly<C::Field
   }
 
   // Return the unified divisor
-  let (_points, _point, mut divisor) = divs.remove(0);
-  divisor.trim_to_point_count(points_len);
-  Some(divisor)
+  let (_points, _point, divisor) = divs.remove(0);
+  divisor.trimmed_to(DegreeBounds::for_points(points_len))
 }

@@ -425,11 +425,7 @@ macro_rules! curve {
 
       fn interpolator_for_scalar_mul() -> &'static ec_divisors::Interpolator<Self> {
         static PRECOMPUTE: std_shims::sync::LazyLock<ec_divisors::Interpolator<$Point>> =
-          std_shims::sync::LazyLock::new(|| {
-            ec_divisors::Interpolator::new(
-              <$Point as ec_divisors::DivisorCurve>::scalar_mul_interpolator_degree(),
-            )
-          });
+          std_shims::sync::LazyLock::new(ec_divisors::Interpolator::for_scalar_mul);
         &PRECOMPUTE
       }
 

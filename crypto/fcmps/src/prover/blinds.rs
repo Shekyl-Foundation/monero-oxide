@@ -28,7 +28,7 @@ where
   fn new(A: G, scalar: &ScalarDecomposition<G::Scalar>) -> Option<Self> {
     let point = Zeroizing::new(A * scalar.scalar());
     let (x, y) = G::to_xy(*point).expect("zero scalar was decomposed");
-    let divisor = scalar.scalar_mul_divisor(A).normalize_x_coefficient()?;
+    let divisor = scalar.scalar_mul_divisor(A)?.normalize_x_coefficient()?;
     Some(ScalarMulAndDivisor { point, x, y, divisor })
   }
 }
