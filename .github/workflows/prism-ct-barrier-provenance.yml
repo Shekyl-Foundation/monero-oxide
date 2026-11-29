@@ -1,0 +1,28 @@
+# Checks that crypto/prism-ct-barrier still matches the shekyl-prism commit it
+# was copied from (crypto/prism-ct-barrier/PROVENANCE.md). A shell check of two
+# SHA-256 sums: no Rust toolchain, a few seconds.
+name: prism-ct-barrier provenance
+
+on:
+  push:
+    branches:
+      - chore/crypto-resync-from-tip
+      - 'fcmp\+\+'
+    paths: &paths
+      - 'crypto/prism-ct-barrier/**'
+      - '.github/workflows/prism-ct-barrier-provenance.yml'
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  provenance:
+    name: prism-ct-barrier matches its shekyl-prism commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # 6.0.0
+      - name: check the copied files against their recorded hashes
+        run: crypto/prism-ct-barrier/check-provenance.sh
