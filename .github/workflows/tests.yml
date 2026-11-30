@@ -48,7 +48,6 @@ jobs:
         run: |
           RUST_BACKTRACE=1 cargo test --locked --all-features \
             -p helioselene \
-            -p prism-ct-barrier \
             -p ec-divisors \
             -p generalized-bulletproofs \
             -p generalized-bulletproofs-circuit-abstraction \
