@@ -1,5 +1,15 @@
 # monero-oxide
 
+> **Archived: this fork is no longer used.** It carried Shekyl's copy of the
+> FCMP++ cryptography until shekyl-core moved those crates first-party in
+> December 2026. They live in
+> [shekyl-core](https://github.com/Shekyl-Foundation/shekyl-core) under
+> `rust/`, where upstream monero-oxide's changes are read and ported by review;
+> [`rust/UPSTREAM_WATCH.toml`](https://github.com/Shekyl-Foundation/shekyl-core/blob/dev/rust/UPSTREAM_WATCH.toml)
+> records how far upstream has been read. The branch
+> `chore/crypto-resync-from-tip` holds this fork's last state. Nothing here is
+> maintained.
+
 monero-oxide is an organization to maintain and develop the `monero-oxide`
 family of libraries, implementing large swaths of the Monero protocol in Rust.
 For information on the organization's information, please see our
